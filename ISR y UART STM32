@@ -1,0 +1,387 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body (Lab 8 A–D)
+  ******************************************************************************
+  * @attention
+  * Copyright (c) 2025 STMicroelectronics.
+  * All rights reserved.
+  * This software is licensed under terms in the LICENSE file in the root dir.
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include <string.h>
+#include <stdio.h>
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+// ================== PINES SUGERIDOS (puedes cambiarlos en tu IOC) ==================
+// Semáforo (Rojo/Amarillo/Verde) – todos en GPIOA (D11/ D12/ D13)
+#define SEM_R_GPIO_Port   GPIOA
+#define SEM_R_Pin         GPIO_PIN_7   // D11
+#define SEM_Y_GPIO_Port   GPIOA
+#define SEM_Y_Pin         GPIO_PIN_6   // D12
+#define SEM_G_GPIO_Port   GPIOA
+#define SEM_G_Pin         GPIO_PIN_5   // D13 (LED)
+
+#define SEM_STEP_MS 1000   // 1 s por luz
+#define GOAL_POS    4      // meta
+
+// Antirrebote
+#define DEBOUNCE_MS 200
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+#define UNUSED(x) (void)(x)
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+UART_HandleTypeDef huart2;
+
+/* USER CODE BEGIN PV */
+// UART
+static uint8_t rxByte = 0;
+
+// Estado del juego
+static volatile uint8_t start_flag     = 0; // llega 'S' -> iniciar semáforo
+static volatile uint8_t inputs_enabled = 0; // 1 = botones activos tras semáforo
+static volatile uint8_t game_over      = 0; // 1 = ya hubo ganador
+
+static volatile uint8_t p1_pos = 0; // 0..4
+static volatile uint8_t p2_pos = 0; // 0..4
+
+// Antirrebote
+static volatile uint32_t lastPressP1_ms = 0;
+static volatile uint32_t lastPressP2_ms = 0;
+
+// Contadores en LEDs (b0..b3) – mapeo recomendado
+static const uint16_t P1_Pins[4]   = {GPIO_PIN_3, GPIO_PIN_5, GPIO_PIN_4, GPIO_PIN_10}; // D3,D4,D5,D6  -> PB3,PB5,PB4,PB10
+static GPIO_TypeDef*   P1_Ports[4] = {GPIOB,      GPIOB,      GPIOB,      GPIOB      };
+
+static const uint16_t P2_Pins[4]   = {GPIO_PIN_8, GPIO_PIN_9, GPIO_PIN_7, GPIO_PIN_6}; // D7,D8,D9,D10 -> PA8,PA9,PC7,PB6
+static GPIO_TypeDef*   P2_Ports[4] = {GPIOA,      GPIOA,      GPIOC,      GPIOB      };
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART2_UART_Init(void);
+/* USER CODE BEGIN PFP */
+static void UART_Send(const char *s);
+static void UART_Send_u(const char *label, uint32_t v);
+static void SemaforoStart(void);
+static void ResetJuego(void);
+static void RenderCounters(void);
+static void SetNibbleToLeds(uint8_t val, GPIO_TypeDef** ports, const uint16_t* pins);
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+static void UART_Send(const char *s)
+{
+  HAL_UART_Transmit(&huart2, (uint8_t*)s, (uint16_t)strlen(s), 100);
+}
+static void UART_Send_u(const char *label, uint32_t v)
+{
+  char msg[64];
+  snprintf(msg, sizeof(msg), "%s%lu\r\n", label, (unsigned long)v);
+  UART_Send(msg);
+}
+
+static void LED_On(GPIO_TypeDef *port, uint16_t pin)  { HAL_GPIO_WritePin(port, pin, GPIO_PIN_SET); }
+static void LED_Off(GPIO_TypeDef *port, uint16_t pin) { HAL_GPIO_WritePin(port, pin, GPIO_PIN_RESET); }
+
+static void SemaforoStart(void)
+{
+  // Apaga todo antes
+  LED_Off(SEM_R_GPIO_Port, SEM_R_Pin);
+  LED_Off(SEM_Y_GPIO_Port, SEM_Y_Pin);
+  LED_Off(SEM_G_GPIO_Port, SEM_G_Pin);
+
+  // Rojo
+  UART_Send("SEM: Rojo\r\n");
+  LED_On(SEM_R_GPIO_Port, SEM_R_Pin);
+  HAL_Delay(SEM_STEP_MS);
+  LED_Off(SEM_R_GPIO_Port, SEM_R_Pin);
+
+  // Amarillo
+  UART_Send("SEM: Amarillo\r\n");
+  LED_On(SEM_Y_GPIO_Port, SEM_Y_Pin);
+  HAL_Delay(SEM_STEP_MS);
+  LED_Off(SEM_Y_GPIO_Port, SEM_Y_Pin);
+
+  // Verde
+  UART_Send("SEM: Verde\r\n");
+  LED_On(SEM_G_GPIO_Port, SEM_G_Pin);
+  HAL_Delay(SEM_STEP_MS);
+  LED_Off(SEM_G_GPIO_Port, SEM_G_Pin);
+}
+
+static void ResetJuego(void)
+{
+  inputs_enabled = 0;
+  game_over      = 0;
+  p1_pos = 0;
+  p2_pos = 0;
+  RenderCounters();
+}
+
+static void SetNibbleToLeds(uint8_t val, GPIO_TypeDef** ports, const uint16_t* pins)
+{
+  for (int i=0;i<4;i++) {
+    HAL_GPIO_WritePin(ports[i], pins[i], (val & (1U<<i)) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  }
+}
+static void RenderCounters(void)
+{
+  SetNibbleToLeds(p1_pos & 0x0F, (GPIO_TypeDef**)P1_Ports, P1_Pins);
+  SetNibbleToLeds(p2_pos & 0x0F, (GPIO_TypeDef**)P2_Ports, P2_Pins);
+}
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+  /* MCU Configuration--------------------------------------------------------*/
+  HAL_Init();
+  SystemClock_Config();
+  MX_GPIO_Init();
+  MX_USART2_UART_Init();
+
+  /* USER CODE BEGIN 2 */
+  ResetJuego();
+  UART_Send("Esperando 'S' para iniciar...\r\n");
+  HAL_UART_Receive_IT(&huart2, &rxByte, 1);
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  while (1)
+  {
+    /* USER CODE BEGIN 3 */
+    if (start_flag) {
+      start_flag = 0;
+
+      // Parte A: Semáforo bloquea entradas hasta terminar
+      UART_Send("OK: comando S recibido. Iniciando semaforo...\r\n");
+      ResetJuego();              // limpia posiciones y LEDs
+      SemaforoStart();
+      inputs_enabled = 1;        // habilita botones
+      UART_Send("Carrera iniciada. Entradas habilitadas.\r\n");
+    }
+    // (resto del juego se maneja por EXTI y callbacks)
+    /* USER CODE END 3 */
+  }
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9;
+  RCC_OscInitStruct.PLL.PREDIV = RCC_PREDIV_DIV1;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) { Error_Handler(); }
+
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource   = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.AHBCLKDivider  = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK) { Error_Handler(); }
+
+  PeriphClkInit.PeriphClockSelection   = RCC_PERIPHCLK_USART2;
+  PeriphClkInit.Usart2ClockSelection   = RCC_USART2CLKSOURCE_PCLK1;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK) { Error_Handler(); }
+}
+
+/**
+  * @brief USART2 Initialization Function
+  */
+static void MX_USART2_UART_Init(void)
+{
+  huart2.Instance          = USART2;
+  huart2.Init.BaudRate     = 38400;         // Hercules: 38400, 8N1, No flow
+  huart2.Init.WordLength   = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits     = UART_STOPBITS_1;
+  huart2.Init.Parity       = UART_PARITY_NONE;
+  huart2.Init.Mode         = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl    = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart2) != HAL_OK) { Error_Handler(); }
+}
+
+/**
+  * @brief GPIO Initialization Function
+  */
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOF_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  // ---------- Semáforo ----------
+  GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull  = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+
+  GPIO_InitStruct.Pin = SEM_R_Pin; HAL_GPIO_Init(SEM_R_GPIO_Port, &GPIO_InitStruct);
+  GPIO_InitStruct.Pin = SEM_Y_Pin; HAL_GPIO_Init(SEM_Y_GPIO_Port, &GPIO_InitStruct);
+  GPIO_InitStruct.Pin = SEM_G_Pin; HAL_GPIO_Init(SEM_G_GPIO_Port, &GPIO_InitStruct);
+
+  HAL_GPIO_WritePin(SEM_R_GPIO_Port, SEM_R_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(SEM_Y_GPIO_Port, SEM_Y_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(SEM_G_GPIO_Port, SEM_G_Pin, GPIO_PIN_RESET);
+
+  // ---------- Contadores (LEDs b0..b3) ----------
+  // P1: PB3, PB5, PB4, PB10
+  GPIO_InitStruct.Pin = GPIO_PIN_3 | GPIO_PIN_5 | GPIO_PIN_4 | GPIO_PIN_10;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3|GPIO_PIN_5|GPIO_PIN_4|GPIO_PIN_10, GPIO_PIN_RESET);
+
+  // P2: PA8, PA9
+  GPIO_InitStruct.Pin = GPIO_PIN_8 | GPIO_PIN_9;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8|GPIO_PIN_9, GPIO_PIN_RESET);
+
+  // P2: PC7
+  GPIO_InitStruct.Pin = GPIO_PIN_7;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, GPIO_PIN_RESET);
+
+  // P2: PB6
+  GPIO_InitStruct.Pin = GPIO_PIN_6;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_RESET);
+
+  // ---------- Botones (PA0 -> EXTI0, PA1 -> EXTI1) ----------
+  GPIO_InitStruct.Pin  = GPIO_PIN_0 | GPIO_PIN_1;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;   // flanco de bajada
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;          // pull-down interno
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  // NVIC EXTI
+  HAL_NVIC_SetPriority(EXTI0_IRQn, 2, 0);
+  HAL_NVIC_EnableIRQ(EXTI0_IRQn);
+  HAL_NVIC_SetPriority(EXTI1_IRQn, 2, 0);
+  HAL_NVIC_EnableIRQ(EXTI1_IRQn);
+}
+
+/* USER CODE BEGIN 4 */
+// ------------------- UART Rx (no bloqueante) -------------------
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART2)
+  {
+    // Compatibilidad con Hercules: aceptar 'S'/'s' e ignorar CR/LF
+    if (rxByte == 'S' || rxByte == 's') {
+      start_flag = 1;
+    }
+    // Rearmar SIEMPRE la recepción
+    HAL_UART_Receive_IT(&huart2, &rxByte, 1);
+  }
+}
+
+// ------------------- Interrupciones de botones (B, C y D) -------------------
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  uint32_t now = HAL_GetTick();
+
+  if (!inputs_enabled || game_over) {
+    return; // ignorar hasta que el semáforo habilite o si ya hubo ganador
+  }
+
+  if (GPIO_Pin == GPIO_PIN_0) // PA0 -> Jugador 1
+  {
+    if ((now - lastPressP1_ms) >= DEBOUNCE_MS)
+    {
+      lastPressP1_ms = now;
+
+      if (p1_pos < GOAL_POS) {
+        p1_pos++;
+        RenderCounters();
+
+        char msg[48];
+        snprintf(msg, sizeof(msg), "P1 -> %u\r\n", (unsigned)p1_pos);
+        UART_Send(msg);
+
+        if (p1_pos >= GOAL_POS) {
+          game_over      = 1;
+          inputs_enabled = 0;
+          UART_Send("Jugador 1 GANÓ\r\n");
+          UART_Send("Envíe 'S' para reiniciar\r\n");
+        }
+      }
+    }
+  }
+  else if (GPIO_Pin == GPIO_PIN_1) // PA1 -> Jugador 2
+  {
+    if ((now - lastPressP2_ms) >= DEBOUNCE_MS)
+    {
+      lastPressP2_ms = now;
+
+      if (p2_pos < GOAL_POS) {
+        p2_pos++;
+        RenderCounters();
+
+        char msg[48];
+        snprintf(msg, sizeof(msg), "P2 -> %u\r\n", (unsigned)p2_pos);
+        UART_Send(msg);
+
+        if (p2_pos >= GOAL_POS) {
+          game_over      = 1;
+          inputs_enabled = 0;
+          UART_Send("Jugador 2 GANÓ\r\n");
+          UART_Send("Envíe 'S' para reiniciar\r\n");
+        }
+      }
+    }
+  }
+}
+/* USER CODE END 4 */
+
+/**
+  * @brief  Error Handler
+  */
+void Error_Handler(void)
+{
+  __disable_irq();
+  while (1) { }
+}
+
+#ifdef USE_FULL_ASSERT
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  (void)file; (void)line;
+}
+#endif
